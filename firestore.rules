@@ -1,0 +1,608 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users
+// Document ID: {uid} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, 1..128 chars, must equal {uid})
+//   - email: string (required, immutable, valid email format, <= 254 chars)
+//   - displayName: string (required, 1..120 chars)
+//   - dept: string (required, 0..160 chars)
+//   - role: string (required, immutable by client, must be 'risk_owner' on create)
+//   - createdAt: timestamp or ISO 8601 string (required, immutable)
+//   - updatedAt: timestamp or ISO 8601 string (required)
+// Access:
+//   - get: owner or admin (users/{auth.uid}.data.role == 'admin')
+//   - list: denied (prevents user/PII enumeration)
+//   - create: owner only with role == 'risk_owner'
+//   - update: owner only, limited to ['displayName', 'dept', 'updatedAt']
+//   - delete: denied
+//
+// Collection: packs
+// Document ID: {packId}
+// Fields:
+//   - id: string (required, immutable, 1..120 chars)
+//   - name: string (required, 1..160 chars)
+//   - subtitle: string (required, 0..300 chars)
+//   - riskCount: int (required, 0..10000)
+//   - isDefault: bool (required, immutable on update)
+//   - createdBy: string (required, immutable, must equal request.auth.uid on create)
+//   - updatedBy: string (required, must equal request.auth.uid)
+//   - updatedAt: timestamp or ISO 8601 string (required)
+// Access:
+//   - read (get, list): any authenticated user
+//   - create/update: any authenticated user with valid schema (enables first-launch seeding)
+//   - delete: creator or admin, only when isDefault != true
+//
+// Subcollection: packs/{packId}/risks
+// Document ID: {riskDocId}
+// Fields:
+//   - id: int (required, immutable, 1..1000000)
+//   - name: string (required, 1..400 chars)
+//   - owner: string (required, 0..1000 chars)
+//   - category: string (required, 0..120 chars)
+//   - threat: string (required, 0..250 chars)
+//   - scenario: string (required, 0..4000 chars)
+//   - existingControls: string (required, 0..8000 chars)
+//   - controlEffective: string (required, enum: 'Yes' | 'Partial' | 'No' | 'N/A')
+//   - mitigationPlan: string (required, 0..4000 chars)
+//   - mitigationOwner: string (required, 0..1000 chars)
+//   - mitigationTimeline: string (required, 0..200 chars)
+//   - rootCause: list (required, <= 10 items)
+//   - cia: list (required, <= 5 items, subset of ['C', 'I', 'A'])
+//   - systems: list (required, <= 100 items)
+//   - riskUniverse: list (required, <= 50 items)
+//   - inherent: map (required, keys: impact, likelihood, level, dims, likDims)
+//   - current: map (required, keys: impact, likelihood, level, dims, likDims)
+//   - residual: map (required, keys: impact, likelihood, level, dims, likDims)
+//   - updatedAt: timestamp or ISO 8601 string (required)
+//   - updatedBy: string (required, must equal request.auth.uid)
+// Access:
+//   - read (get, list): any authenticated user
+//   - create/update: any authenticated user with valid schema
+//   - delete: admin only
+//
+// Collection: riskTemplates
+// Document ID: {tplId}
+// Fields:
+//   - id: string (required, immutable, 1..120 chars)
+//   - title: string (required, 1..200 chars)
+//   - desc: string (required, 0..400 chars)
+//   - name: string (required, 1..400 chars)
+//   - category: string (required, 0..120 chars)
+//   - threat: string (required, 0..250 chars)
+//   - scenario: string (required, 0..4000 chars)
+//   - owner: string (required, 0..1000 chars)
+//   - rootCause: list (required, <= 10 items)
+//   - cia: list (required, <= 5 items, subset of ['C', 'I', 'A'])
+//   - systems: list (required, <= 100 items)
+//   - riskUniverse: list (required, <= 50 items)
+//   - existingControls: string (required, 0..8000 chars)
+//   - controlEffective: string (required, enum: 'Yes' | 'Partial' | 'No' | 'N/A')
+//   - inherent: map (required, score map)
+//   - current: map (required, score map)
+//   - residual: map (optional, score map)
+//   - mitigationPlan: string (required, 0..4000 chars)
+//   - mitigationOwner: string (required, 0..1000 chars)
+//   - mitigationTimeline: string (required, 0..200 chars)
+//   - updatedAt: timestamp or ISO 8601 string (required)
+//   - updatedBy: string (required, must equal request.auth.uid)
+//   - createdBy: string (optional, immutable if set, must equal request.auth.uid on create)
+// Access:
+//   - read (get, list): any authenticated user
+//   - create/update: any authenticated user with valid schema
+//   - delete: admin or creator (resource.data.get('createdBy', '') == request.auth.uid)
+//
+// Collection: reportTemplates
+// Document ID: {rptId}
+// Fields:
+//   - id: string (required, immutable, 1..120 chars)
+//   - name: string (required, 1..200 chars)
+//   - title: string (required, 1..300 chars)
+//   - subtitle: string (required, 0..400 chars)
+//   - footer: string (required, 0..300 chars)
+//   - filter: string (required, enum: 'ALL' | 'HIGH_PLUS' | 'VERY_HIGH' | 'WITH_MITIGATION')
+//   - orientation: string (required, enum: 'landscape' | 'portrait')
+//   - columns: list (required, size 1..30)
+//   - updatedAt: timestamp or ISO 8601 string (required)
+//   - updatedBy: string (required, must equal request.auth.uid)
+//   - createdBy: string (optional, immutable if set, must equal request.auth.uid on create)
+// Access:
+//   - read (get, list): any authenticated user
+//   - create/update: any authenticated user with valid schema
+//   - delete: admin or creator (resource.data.get('createdBy', '') == request.auth.uid)
+//
+// Document: catalogs/master
+// Fields:
+//   - systems: list (required, <= 200 items, each item { id, name, desc })
+//   - owners: list (required, <= 100 items, strings)
+//   - mitOwners: list (required, <= 150 items, strings)
+//   - universe: list (required, <= 100 items, strings)
+//   - updatedAt: timestamp or ISO 8601 string (required)
+//   - updatedBy: string (required, must equal request.auth.uid)
+// Access:
+//   - get: any authenticated user
+//   - list: denied
+//   - create/update: any authenticated user with valid schema (consider restricting to admin in production)
+//   - delete: denied
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Admin check derived from server-controlled users/{uid}.role field.
+    // Clients cannot set role != 'risk_owner' on create or modify role on update.
+    // For production hardening, consider migrating to Auth custom claims.
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStrLen(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Allows Firestore Timestamp (preferred) or ISO 8601 date string.
+    // Note: regex checks format only, not logical calendar validity.
+    function isValidDateOrTimestamp(val) {
+      return (val is timestamp) ||
+        (val is string &&
+          val.size() >= 10 &&
+          val.size() <= 40 &&
+          val.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$"));
+    }
+
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    function isValidStringList(val, maxSize, maxItemLen) {
+      return val is list &&
+        val.size() <= maxSize &&
+        (val.size() == 0 || (val[0] is string && val[0].size() <= maxItemLen));
+    }
+
+    function isValidCiaList(val) {
+      return val is list &&
+        val.size() <= 5 &&
+        val.hasOnly(['C', 'I', 'A']);
+    }
+
+    function isValidDimValue(dims, key) {
+      return !(key in dims) ||
+        dims[key] == null ||
+        (dims[key] is number && dims[key] >= 0 && dims[key] <= 5);
+    }
+
+    function isValidDimsMap(dims) {
+      return dims is map &&
+        dims.keys().hasOnly([
+          'financial',
+          'reputation',
+          'regulatory',
+          'operational',
+          'safety',
+          'customer',
+          'confidential',
+          'integrity',
+          'availability'
+        ]) &&
+        isValidDimValue(dims, 'financial') &&
+        isValidDimValue(dims, 'reputation') &&
+        isValidDimValue(dims, 'regulatory') &&
+        isValidDimValue(dims, 'operational') &&
+        isValidDimValue(dims, 'safety') &&
+        isValidDimValue(dims, 'customer') &&
+        isValidDimValue(dims, 'confidential') &&
+        isValidDimValue(dims, 'integrity') &&
+        isValidDimValue(dims, 'availability');
+    }
+
+    function isValidLikDimsMap(likDims) {
+      return likDims is map &&
+        likDims.keys().hasOnly([
+          'frequency',
+          'discoverability',
+          'exploitability',
+          'reproducibility'
+        ]) &&
+        isValidDimValue(likDims, 'frequency') &&
+        isValidDimValue(likDims, 'discoverability') &&
+        isValidDimValue(likDims, 'exploitability') &&
+        isValidDimValue(likDims, 'reproducibility');
+    }
+
+    function isValidScoreMap(score) {
+      return score is map &&
+        score.keys().hasOnly(['impact', 'likelihood', 'level', 'dims', 'likDims']) &&
+        (!('impact' in score) || score.impact == null || (score.impact is number && score.impact >= 0 && score.impact <= 5)) &&
+        (!('likelihood' in score) || score.likelihood == null || (score.likelihood is number && score.likelihood >= 0 && score.likelihood <= 5)) &&
+        (!('level' in score) || isStrLen(score.level, 0, 40)) &&
+        (!('dims' in score) || isValidDimsMap(score.dims)) &&
+        (!('likDims' in score) || isValidLikDimsMap(score.likDims));
+    }
+
+    function isValidOptionalCreatedByOnCreate(data) {
+      return !('createdBy' in data) ||
+        (isStrLen(data.createdBy, 1, 128) && data.createdBy == request.auth.uid);
+    }
+
+    function isValidOptionalCreatedByField(data) {
+      return !('createdBy' in data) || isStrLen(data.createdBy, 1, 128);
+    }
+
+    // ===============================================================
+    // Domain Validators (used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      let allowed = ['uid', 'email', 'displayName', 'dept', 'role', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isStrLen(data.uid, 1, 128) &&
+        data.uid == uid &&
+        isValidEmail(data.email) &&
+        isStrLen(data.displayName, 1, 120) &&
+        isStrLen(data.dept, 0, 160) &&
+        data.role in ['risk_owner', 'admin'] &&
+        isValidDateOrTimestamp(data.createdAt) &&
+        isValidDateOrTimestamp(data.updatedAt);
+    }
+
+    function isValidPack(data) {
+      let allowed = ['id', 'name', 'subtitle', 'riskCount', 'isDefault', 'createdBy', 'updatedBy', 'updatedAt'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isStrLen(data.id, 1, 120) &&
+        isStrLen(data.name, 1, 160) &&
+        isStrLen(data.subtitle, 0, 300) &&
+        data.riskCount is int &&
+        data.riskCount >= 0 &&
+        data.riskCount <= 10000 &&
+        data.isDefault is bool &&
+        isStrLen(data.createdBy, 1, 128) &&
+        isStrLen(data.updatedBy, 1, 128) &&
+        data.updatedBy == request.auth.uid &&
+        isValidDateOrTimestamp(data.updatedAt);
+    }
+
+    function isValidRisk(data) {
+      let allowed = [
+        'id',
+        'name',
+        'owner',
+        'category',
+        'threat',
+        'scenario',
+        'existingControls',
+        'controlEffective',
+        'mitigationPlan',
+        'mitigationOwner',
+        'mitigationTimeline',
+        'rootCause',
+        'cia',
+        'systems',
+        'riskUniverse',
+        'inherent',
+        'current',
+        'residual',
+        'updatedAt',
+        'updatedBy'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.id is int &&
+        data.id >= 1 &&
+        data.id <= 1000000 &&
+        isStrLen(data.name, 1, 400) &&
+        isStrLen(data.owner, 0, 1000) &&
+        isStrLen(data.category, 0, 120) &&
+        isStrLen(data.threat, 0, 250) &&
+        isStrLen(data.scenario, 0, 4000) &&
+        isStrLen(data.existingControls, 0, 8000) &&
+        data.controlEffective in ['Yes', 'Partial', 'No', 'N/A'] &&
+        isStrLen(data.mitigationPlan, 0, 4000) &&
+        isStrLen(data.mitigationOwner, 0, 1000) &&
+        isStrLen(data.mitigationTimeline, 0, 200) &&
+        isValidStringList(data.rootCause, 10, 200) &&
+        isValidCiaList(data.cia) &&
+        isValidStringList(data.systems, 100, 200) &&
+        isValidStringList(data.riskUniverse, 50, 300) &&
+        isValidScoreMap(data.inherent) &&
+        isValidScoreMap(data.current) &&
+        isValidScoreMap(data.residual) &&
+        isValidDateOrTimestamp(data.updatedAt) &&
+        isStrLen(data.updatedBy, 1, 128) &&
+        data.updatedBy == request.auth.uid;
+    }
+
+    function isValidRiskTemplate(data) {
+      let required = [
+        'id',
+        'title',
+        'desc',
+        'name',
+        'category',
+        'threat',
+        'scenario',
+        'owner',
+        'rootCause',
+        'cia',
+        'systems',
+        'riskUniverse',
+        'existingControls',
+        'controlEffective',
+        'inherent',
+        'current',
+        'mitigationPlan',
+        'mitigationOwner',
+        'mitigationTimeline',
+        'updatedAt',
+        'updatedBy'
+      ];
+      let allowed = [
+        'id',
+        'title',
+        'desc',
+        'name',
+        'category',
+        'threat',
+        'scenario',
+        'owner',
+        'rootCause',
+        'cia',
+        'systems',
+        'riskUniverse',
+        'existingControls',
+        'controlEffective',
+        'inherent',
+        'current',
+        'residual',
+        'mitigationPlan',
+        'mitigationOwner',
+        'mitigationTimeline',
+        'updatedAt',
+        'updatedBy',
+        'createdBy'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        isStrLen(data.id, 1, 120) &&
+        isStrLen(data.title, 1, 200) &&
+        isStrLen(data.desc, 0, 400) &&
+        isStrLen(data.name, 1, 400) &&
+        isStrLen(data.category, 0, 120) &&
+        isStrLen(data.threat, 0, 250) &&
+        isStrLen(data.scenario, 0, 4000) &&
+        isStrLen(data.owner, 0, 1000) &&
+        isValidStringList(data.rootCause, 10, 200) &&
+        isValidCiaList(data.cia) &&
+        isValidStringList(data.systems, 100, 200) &&
+        isValidStringList(data.riskUniverse, 50, 300) &&
+        isStrLen(data.existingControls, 0, 8000) &&
+        data.controlEffective in ['Yes', 'Partial', 'No', 'N/A'] &&
+        isValidScoreMap(data.inherent) &&
+        isValidScoreMap(data.current) &&
+        (!('residual' in data) || isValidScoreMap(data.residual)) &&
+        isStrLen(data.mitigationPlan, 0, 4000) &&
+        isStrLen(data.mitigationOwner, 0, 1000) &&
+        isStrLen(data.mitigationTimeline, 0, 200) &&
+        isValidDateOrTimestamp(data.updatedAt) &&
+        isStrLen(data.updatedBy, 1, 128) &&
+        data.updatedBy == request.auth.uid &&
+        isValidOptionalCreatedByField(data);
+    }
+
+    function isValidReportTemplate(data) {
+      let required = [
+        'id',
+        'name',
+        'title',
+        'subtitle',
+        'footer',
+        'filter',
+        'orientation',
+        'columns',
+        'updatedAt',
+        'updatedBy'
+      ];
+      let allowed = [
+        'id',
+        'name',
+        'title',
+        'subtitle',
+        'footer',
+        'filter',
+        'orientation',
+        'columns',
+        'updatedAt',
+        'updatedBy',
+        'createdBy'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        isStrLen(data.id, 1, 120) &&
+        isStrLen(data.name, 1, 200) &&
+        isStrLen(data.title, 1, 300) &&
+        isStrLen(data.subtitle, 0, 400) &&
+        isStrLen(data.footer, 0, 300) &&
+        data.filter in ['ALL', 'HIGH_PLUS', 'VERY_HIGH', 'WITH_MITIGATION'] &&
+        data.orientation in ['landscape', 'portrait'] &&
+        data.columns is list &&
+        data.columns.size() >= 1 &&
+        data.columns.size() <= 30 &&
+        data.columns[0] is string &&
+        data.columns[0].size() >= 1 &&
+        data.columns[0].size() <= 60 &&
+        isValidDateOrTimestamp(data.updatedAt) &&
+        isStrLen(data.updatedBy, 1, 128) &&
+        data.updatedBy == request.auth.uid &&
+        isValidOptionalCreatedByField(data);
+    }
+
+    function isValidMasterCatalog(data) {
+      let allowed = ['systems', 'owners', 'mitOwners', 'universe', 'updatedAt', 'updatedBy'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isValidList(data.systems, 200) &&
+        (data.systems.size() == 0 ||
+          (data.systems[0] is map && data.systems[0].keys().hasOnly(['id', 'name', 'desc']))) &&
+        isValidStringList(data.owners, 100, 300) &&
+        isValidStringList(data.mitOwners, 150, 300) &&
+        isValidStringList(data.universe, 100, 300) &&
+        isValidDateOrTimestamp(data.updatedAt) &&
+        isStrLen(data.updatedBy, 1, 128) &&
+        data.updatedBy == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User Profiles (PII protected: no list, no client delete, no role escalation)
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if false;
+
+      allow create: if isOwner(uid) &&
+        uidUnchanged() &&
+        isValidUser(request.resource.data, uid) &&
+        request.resource.data.role == 'risk_owner';
+
+      allow update: if isOwner(uid) &&
+        uidNotModified() &&
+        isValidUser(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'email', 'role', 'createdAt']) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'dept', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // 2. Assessment Packs
+    match /packs/{packId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() &&
+        isValidPack(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid;
+
+      allow update: if isAuthenticated() &&
+        isValidPack(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'createdBy', 'isDefault']);
+
+      allow delete: if isAuthenticated() &&
+        resource.data.get('isDefault', false) != true &&
+        (resource.data.createdBy == request.auth.uid || isAdmin());
+
+      // 3. Risk Records within a Pack
+      match /risks/{riskDocId} {
+        allow read: if isAuthenticated();
+
+        allow create: if isAuthenticated() &&
+          isValidRisk(request.resource.data);
+
+        allow update: if isAuthenticated() &&
+          isValidRisk(request.resource.data) &&
+          areImmutableFieldsUnchanged(['id']);
+
+        allow delete: if isAdmin();
+      }
+    }
+
+    // 4. Risk Templates
+    match /riskTemplates/{tplId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() &&
+        isValidRiskTemplate(request.resource.data) &&
+        isValidOptionalCreatedByOnCreate(request.resource.data);
+
+      allow update: if isAuthenticated() &&
+        isValidRiskTemplate(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'createdBy']);
+
+      allow delete: if isAuthenticated() &&
+        (isAdmin() || resource.data.get('createdBy', '') == request.auth.uid);
+    }
+
+    // 5. Report Templates
+    match /reportTemplates/{rptId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() &&
+        isValidReportTemplate(request.resource.data) &&
+        isValidOptionalCreatedByOnCreate(request.resource.data);
+
+      allow update: if isAuthenticated() &&
+        isValidReportTemplate(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'createdBy']);
+
+      allow delete: if isAuthenticated() &&
+        (isAdmin() || resource.data.get('createdBy', '') == request.auth.uid);
+    }
+
+    // 6. Master Catalogs (single document, no listing, no deletion)
+    match /catalogs/master {
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      allow create, update: if isAuthenticated() &&
+        isValidMasterCatalog(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    // 7. Default Deny-All Fallback
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
